@@ -378,13 +378,18 @@ fi
 # fenêtre égale le Q le plus haut (il ne fait que croître dans une fenêtre).
 # Format : une ligne « clé Q resets_at » par fenêtre.
 # Un fichier par compte : chaque compte a ses propres quotas.
+# Un relevé terminé depuis plus d'une fenêtre complète est périmé : aucune session
+# n'a revu cette fenêtre depuis, soit par inactivité, soit parce que le forfait
+# n'en a plus (Ultra : pas de fenêtre 5h). Ignoré, il disparaît du fichier à la
+# prochaine écriture.
 RL_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/claude-statusline/rate-limits"
 [[ "$account_id" =~ ^[0-9A-Fa-f-]+$ ]] && RL_CACHE+="-$account_id"
-declare -A RL_PCT=() RL_RESET=()
+declare -A RL_PCT=() RL_RESET=() RL_LEN=([five_hour]=18000 [seven_day]=604800)
 if [ -r "$RL_CACHE" ]; then
     while read -r k p r; do
         # Valeurs entières uniquement : rien d'autre n'entre dans l'arithmétique.
         [[ "$k" =~ ^(five_hour|seven_day)$ && "$p" =~ ^[0-9]+$ && "$r" =~ ^[0-9]+$ ]] || continue
+        (( now_s >= r + RL_LEN[$k] )) && continue
         RL_PCT[$k]=$p; RL_RESET[$k]=$r
     done < "$RL_CACHE"
 fi
@@ -569,11 +574,13 @@ window_block() {
 }
 
 # Préfixe collé à la jauge ; l'espace n'est gardée que devant « N/A ».
-five_display="${DIM}❺${RESET}"
+# Quota hebdo connu sans quota 5h : le forfait n'a pas de fenêtre 5h (ou elle est
+# périmée), le bloc est vide donc masqué. « N/A » seulement sans aucun relevé.
+five_display=""
 if [ -n "$five_pct" ]; then
-    five_display+=$(window_block "$five_pct" "$five_reset_s" 5h)
-else
-    five_display+=" ${DIM}N/A${RESET}"
+    five_display="${DIM}❺${RESET}$(window_block "$five_pct" "$five_reset_s" 5h)"
+elif [ -z "$week_pct" ]; then
+    five_display="${DIM}❺${RESET} ${DIM}N/A${RESET}"
 fi
 week_display=""
 if [ -n "$week_pct" ]; then

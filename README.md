@@ -48,8 +48,9 @@ avec `--:--`.
 - `npm` (facultatif) → sert uniquement à détecter une nouvelle version de
   Claude Code, une fois par heure
 
-Les quotas ❺/❼ ne s'affichent qu'avec un abonnement Claude (Pro/Max), après la
-première réponse de l'API dans la session.
+Les quotas ❺/❼ ne s'affichent qu'avec un abonnement Claude (Pro/Max/Ultra), après la
+première réponse de l'API dans la session. Le bloc ❺ est masqué quand le forfait n'a
+pas de fenêtre de 5 h (Ultra) : Claude Code fournit alors le quota hebdo seul.
 
 ## Installation
 
@@ -189,7 +190,9 @@ Elles peuvent aussi être exportées dans le shell qui lance `claude`.
   profils (`CLAUDE_CONFIG_DIR`) ; `rate-limits` tout court quand le profil n'a
   pas de connexion claude.ai. Celui laissé par une version antérieure, commun à
   tous les comptes, n'est plus lu dès que le compte est connu et peut être
-  supprimé.
+  supprimé. Un relevé terminé depuis plus d'une fenêtre complète (5 h ou 7 jours)
+  est ignoré : aucune session ne l'a revu depuis, par inactivité ou parce que le
+  forfait n'a plus cette fenêtre.
 - `~/.cache/claude-statusline/latest-version` → dernière version publiée de
   Claude Code, mise en cache une heure.
 
