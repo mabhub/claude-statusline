@@ -144,6 +144,8 @@ Tous facultatifs, dans un fichier de réglages ou par variables d'environnement 
 | `CLAUDE_STATUSLINE_PROJECTS_DIRS` | Dossiers de projets séparés par `:`. Dedans, le chemin est affiché relatif, précédé d'une icône.                |
 | `CLAUDE_STATUSLINE_PROJECTS_ICON` | Icône de ces dossiers (défaut `🛠️`).                                                                           |
 | `CLAUDE_STATUSLINE_THEME`         | `light` ou `dark` → palette des couleurs d'effort. Par défaut, le réglage clair/sombre de GNOME, sinon `light`. |
+| `CLAUDE_STATUSLINE_COMPACT`       | `1` → formes courtes : `Opus h`, jauges de 5 cases portant le `%`, `◷` seul pour le cache. Défaut `0`.          |
+| `CLAUDE_STATUSLINE_FORMAT`        | `line` (défaut) ou `blocks` → une ligne par bloc (voir [Intégrer à une autre barre](#intégrer-à-une-autre-barre)). |
 
 Le script tourne sans terminal attaché et ne peut pas connaître le fond du
 terminal → `CLAUDE_STATUSLINE_THEME` sert à l'indiquer hors de GNOME.
@@ -179,6 +181,38 @@ peut les poser dans la commande :
 ```
 
 Elles peuvent aussi être exportées dans le shell qui lance `claude`.
+
+## Intégrer à une autre barre
+
+Avec `CLAUDE_STATUSLINE_FORMAT=blocks`, le script n'écrit plus une ligne
+composée mais une ligne par mot du gabarit (`CLAUDE_STATUSLINE_BLOCKS`), dans
+son ordre :
+
+```text
+dir<TAB>forme normale<TAB>forme courte
+|
+model<TAB>forme normale<TAB>forme courte
+…
+```
+
+- `|` marque un séparateur du gabarit, aucun ` | ` n'est ajouté aux textes
+- un bloc vide garde sa ligne, avec deux champs vides
+- les textes gardent leurs couleurs ANSI
+- la forme courte est celle de `CLAUDE_STATUSLINE_COMPACT=1`, ou la forme normale
+  pour les blocs qui n'en ont pas
+
+Un autre programme peut ainsi recomposer la ligne à sa façon, choisir la forme
+de chaque bloc selon la place disponible ou en retirer.
+
+## Tests
+
+```sh
+bash tests/run.sh
+```
+
+Les tests tournent dans un dossier temporaire (ni compte, ni cache, ni réglages
+réels, pas d'appel à `npm`). Ils vérifient entre autres que la sortie par défaut
+reste identique à celle de la version commitée.
 
 ## Fichiers créés
 

@@ -19,6 +19,13 @@
 #   CLAUDE_STATUSLINE_PROJECTS_ICON  icône de ces dossiers (défaut 🛠️)
 #   CLAUDE_STATUSLINE_THEME          light | dark : couleurs de l'effort (défaut :
 #                                    réglage clair/sombre de GNOME, sinon light)
+#   CLAUDE_STATUSLINE_COMPACT        1 : formes courtes (« Opus h », jauges de 5 cases
+#                                    avec le %, ◷ seul pour le cache) ; défaut 0
+#   CLAUDE_STATUSLINE_FORMAT         line | blocks : « blocks » écrit une ligne par mot
+#                                    du gabarit, « nom<TAB>forme normale<TAB>forme
+#                                    courte » pour un bloc, « | » pour un séparateur,
+#                                    pour qu'un autre programme compose sa propre
+#                                    ligne (défaut line)
 
 input=$(cat)
 
@@ -44,7 +51,7 @@ CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/claude-statusline/config"
 if [ -r "$CONFIG_FILE" ]; then
     declare -A config=()
     while IFS= read -r line || [ -n "$line" ]; do
-        [[ "$line" =~ ^[[:space:]]*(CLAUDE_STATUSLINE_(BLOCKS|ACCOUNT|PROJECTS_DIRS|PROJECTS_ICON|THEME))[[:space:]]*=[[:space:]]*(.*[^[:space:]])?[[:space:]]*$ ]] \
+        [[ "$line" =~ ^[[:space:]]*(CLAUDE_STATUSLINE_(BLOCKS|ACCOUNT|PROJECTS_DIRS|PROJECTS_ICON|THEME|COMPACT|FORMAT))[[:space:]]*=[[:space:]]*(.*[^[:space:]])?[[:space:]]*$ ]] \
             || continue
         key=${BASH_REMATCH[1]} val=${BASH_REMATCH[3]}
         [[ "$val" =~ ^\"(.*)\"$ || "$val" =~ ^\'(.*)\'$ ]] && val=${BASH_REMATCH[1]}
@@ -109,6 +116,10 @@ now_s=$EPOCHSECONDS
     def clean: tostring | gsub("[\u0000-\u001f\u007f-\u009f]"; "");
     .oauthAccount // {} | (.accountUuid // ""), (.emailAddress // ""), (.displayName // ""), (.organizationName // "") | clean
 ' "${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json" 2>/dev/null)
+
+# Formes courtes : seulement si la sortie les utilise (le script tourne souvent).
+want_short=0
+[[ "${CLAUDE_STATUSLINE_COMPACT:-0}" == 1 || "${CLAUDE_STATUSLINE_FORMAT:-}" == blocks ]] && want_short=1
 
 # --- Gabarit : blocs affichés et séparateurs, dans l'ordre ---
 # « | » est un mot à part entière, même collé à ses voisins (« dir|model »).
@@ -316,7 +327,7 @@ gauge_label() {
 # GNOME sert d'indice.
 rgb() { printf '\033[1;38;2;%sm' "$1"; }  # gras + couleur 24 bits, $1 = "r;g;b"
 
-effort_display=""
+effort_display="" effort_short=""
 if [ -n "$effort" ]; then
     theme="${CLAUDE_STATUSLINE_THEME:-}"
     if [ -z "$theme" ] && [ "$(gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null)" = "'prefer-dark'" ]; then
@@ -336,6 +347,9 @@ if [ -n "$effort" ]; then
         *)      effort_display="${GREEN}${effort}" ;;
     esac
     effort_display+="${RESET}"
+    # Forme courte : l'initiale, dans la couleur de sa première lettre (le texte
+    # commence par une séquence SGR, dont le premier « m » est la fin).
+    effort_short="${effort_display%%m*}m${effort:0:1}${RESET}"
 fi
 
 # --- Alternance des textes toutes les 5 s, calée sur l'horloge ---
@@ -366,9 +380,11 @@ if [ -n "$used_pct" ]; then
     # Jauge de 10 caractères = 80 crans (1,25 % chacun), comme les fenêtres ❺/❼,
     # portant la valeur exacte du %.
     pct_display=$(gauge_label $(( used_int * 80 / 100 )) 10 "${used_int}%" "$PCT_COLOR" "$PCT_BG" "$PCT_TEXT")
+    (( want_short )) && pct_short=$(gauge_label $(( used_int * 40 / 100 )) 5 "${used_int}%" "$PCT_COLOR" "$PCT_BG" "$PCT_TEXT")
 else
     pct_display="${DIM}N/A${RESET}"
 fi
+pct_short=${pct_short:-$pct_display}
 
 # --- Quotas partagés entre sessions ---
 # Les quotas sont communs à toutes les sessions, mais chacune ne reçoit
@@ -462,9 +478,10 @@ fi
 
 # --- Bloc d'une fenêtre de quota : jauge double quota/temps + flèche de projection · fin ---
 # $1 = quota consommé en % (entier), $2 = fin de fenêtre en epoch s (peut être vide),
-# $3 = type de fenêtre : 5h (défaut) ou 7d.
+# $3 = type de fenêtre : 5h (défaut) ou 7d, $4 = largeur : 10 (défaut) ou 5 ; en
+# 5 cases (forme courte), la jauge porte le % au lieu de la fin de fenêtre.
 window_block() {
-    local window_pct="$1" reset_s="$2" kind="${3:-5h}" window_len_s
+    local window_pct="$1" reset_s="$2" kind="${3:-5h}" cells="${4:-10}" window_len_s
     local window_elapsed_pct="" window_eighths="" start_s elapsed eighths proj
     local out
     case "$kind" in
@@ -479,7 +496,7 @@ window_block() {
     # la place de la flèche en 5h) ; la fenêtre suivante ne démarrera qu'au
     # prochain message.
     if [ -n "$reset_s" ] && (( now_s >= reset_s )); then
-        printf '%s' "$(gauge_dual 0 0 10 "$TRACK_RGB" "--:--")"
+        printf '%s' "$(gauge_dual 0 0 "$cells" "$TRACK_RGB" "--:--")"
         [ "$kind" = 7d ] || printf ' '
         return
     fi
@@ -494,9 +511,9 @@ window_block() {
         [ "$elapsed" -lt 1 ] && elapsed=1      # garde-fou division
         [ "$elapsed" -gt 100 ] && elapsed=100
         window_elapsed_pct="$elapsed"
-        eighths=$(( (now_s - start_s) * 80 / window_len_s ))  # 0..80, cran = 3 min 45 s (5h) / 2h06 (7d)
+        eighths=$(( (now_s - start_s) * cells * 8 / window_len_s ))  # 0..80, cran = 3 min 45 s (5h) / 2h06 (7d)
         [ "$eighths" -lt 0 ] && eighths=0
-        [ "$eighths" -gt 80 ] && eighths=80
+        [ "$eighths" -gt $(( cells * 8 )) ] && eighths=$(( cells * 8 ))
         window_eighths="$eighths"
     fi
 
@@ -535,7 +552,9 @@ window_block() {
     #   7d : jour+heure de fin « Sa22ₕ » / reste « 2ⱼ14ₕ », « 5ₕ » sous le jour
     # La longueur varie (2 à 5 caractères) sans rien décaler : le texte est dans la jauge.
     local end_text=""
-    if [ -n "$window_eighths" ]; then
+    if (( cells < 10 )); then
+        end_text="${window_pct}%"
+    elif [ -n "$window_eighths" ]; then
         local remain_s=$(( reset_s - now_s )) remain_m remain_h dow
         local DAYS=(Lu Ma Me Je Ve Sa Di)
         [ "$remain_s" -lt 0 ] && remain_s=0
@@ -565,8 +584,8 @@ window_block() {
 
     # --- Jauge double quota/temps : 10 caractères = 80 crans (1,25 % chacun) ---
     # Sans fin de fenêtre connue, le temps est inconnu : quota seul (T = Q).
-    local nq=$(( window_pct * 80 / 100 ))
-    out=$(gauge_dual "$nq" "${window_eighths:-$nq}" 10 "${QUOTA_COLORS[lv]}" "$end_text")
+    local nq=$(( window_pct * cells * 8 / 100 ))
+    out=$(gauge_dual "$nq" "${window_eighths:-$nq}" "$cells" "${QUOTA_COLORS[lv]}" "$end_text")
 
     # --- Flèche de tendance (5h), juste après la jauge, couleur du niveau ---
     [ "$kind" = 7d ] || out+=$'\033[38;2;'"${QUOTA_COLORS[lv]}m${QUOTA_GLYPHS[lv]}${RESET}"
@@ -576,15 +595,18 @@ window_block() {
 # Préfixe collé à la jauge ; l'espace n'est gardée que devant « N/A ».
 # Quota hebdo connu sans quota 5h : le forfait n'a pas de fenêtre 5h (ou elle est
 # périmée), le bloc est vide donc masqué. « N/A » seulement sans aucun relevé.
-five_display=""
+five_display="" five_short=""
 if [ -n "$five_pct" ]; then
     five_display="${DIM}❺${RESET}$(window_block "$five_pct" "$five_reset_s" 5h)"
+    (( want_short )) && five_short="${DIM}❺${RESET}$(window_block "$five_pct" "$five_reset_s" 5h 5)"
 elif [ -z "$week_pct" ]; then
     five_display="${DIM}❺${RESET} ${DIM}N/A${RESET}"
+    five_short=$five_display
 fi
-week_display=""
+week_display="" week_short=""
 if [ -n "$week_pct" ]; then
     week_display="${DIM}❼${RESET}$(window_block "$week_pct" "$week_reset_s" 7d)"
+    (( want_short )) && week_short="${DIM}❼${RESET}$(window_block "$week_pct" "$week_reset_s" 7d 5)"
 fi
 
 # --- Cache de prompt : temps écoulé depuis la dernière réponse ---
@@ -592,7 +614,7 @@ fi
 # maintenant >= expires_at, sans attendre le champ `warm` du prochain rafraîchissement.
 # Texte coloré (sans fond), le temps écoulé arrondi en dessous :
 # « 42ₛ », « 12ₘ », « 1ₕ23ₘ », « 2ⱼ05ₕ ».
-cache_display=""
+cache_display="" cache_short=""
 ttl_s=""
 if [[ "$cache_ttl" =~ ^([0-9]+)([smh])$ ]]; then
     case "${BASH_REMATCH[2]}" in
@@ -620,6 +642,7 @@ if [ -n "$cache_expires_s" ] && (( ttl_s > 0 )); then
     else printf -v since_text '%dⱼ%02dₕ' $(( since_s / 86400 )) $(( since_s % 86400 / 3600 ))
     fi
     cache_display="${DIM}◷${RESET} "$'\033[38;2;'"${QUOTA_COLORS[lv]}m${since_text}${RESET}"
+    cache_short=$'\033[38;2;'"${QUOTA_COLORS[lv]}m◷${RESET}"
 fi
 
 # --- Coût API ---
@@ -657,6 +680,41 @@ declare -A BLOCK=(
     [version]="$version_display"
     [account]="$account_display"
 )
+# Formes courtes : premier mot du modèle et initiale de l'effort, jauges de 5
+# cases, ◷ seul ; les autres blocs gardent leur texte.
+declare -A SHORT=()
+if (( want_short )); then
+    SHORT=(
+        [model]="${BOLD}${GREEN}${model%% *}${RESET}${effort_short:+ $effort_short}"
+        [context]="$pct_short"
+        [cache]="$cache_short"
+        [5h]="$five_short"
+        [7d]="$week_short"
+    )
+fi
+
+# Sortie par blocs : une ligne par mot du gabarit, sans séparateur ajouté.
+# Un bloc vide garde sa ligne (champs vides) ; tabulations et retours à la
+# ligne remplacés par des espaces pour ne pas casser le format.
+if [ "${CLAUDE_STATUSLINE_FORMAT:-}" = blocks ]; then
+    for word in "${layout[@]}"; do
+        if [ "$word" = "|" ]; then printf '|\n'; continue; fi
+        if [ -n "${BLOCK[$word]+set}" ]; then
+            text="${BLOCK[$word]}"
+        else
+            text=$'\033[33m⚠'"${word//[[:cntrl:]]/}${RESET}"
+        fi
+        short="${SHORT[$word]-$text}"
+        word="${word//[[:cntrl:]]/}"
+        printf '%s\t%s\t%s\n' "$word" "${text//[$'\t\n']/ }" "${short//[$'\t\n']/ }"
+    done
+    exit 0
+fi
+
+if [ "${CLAUDE_STATUSLINE_COMPACT:-0}" = 1 ]; then
+    for word in "${!SHORT[@]}"; do BLOCK[$word]="${SHORT[$word]}"; done
+fi
+
 line="" prev="" sep=""
 for word in "${layout[@]}"; do
     if [ "$word" = "|" ]; then sep="|"; continue; fi
