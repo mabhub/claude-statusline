@@ -100,5 +100,47 @@ out=$(bash statusline.sh <<<"$basic")
 check_eq "config : FORMAT lu" model "${out%%$'\t'*}"
 rm "$XDG_CONFIG_HOME/claude-statusline/config"
 
+# --- Quotas partagés : le relevé le plus récent l'emporte, même plus bas ---
+rl_reset=$(( EPOCHSECONDS + 200000 )) rl_reset5=$(( EPOCHSECONDS + 3600 ))
+# Fins de cache de prompt (TTL 1 h) : dernière réponse API il y a 9 h 20 ou 10 min.
+api_old=$(( EPOCHSECONDS - 30000 )) api_new=$(( EPOCHSECONDS + 3000 ))
+rl_clear() { rm -rf "$XDG_CACHE_HOME"/claude-statusline/{rate-limits,sessions}*; }
+week() { # week SESSION Q FIN_DU_CACHE [Q_5H] : % du bloc 7d (forme courte) dans REPLY
+  local json
+  json=$(jq --arg s "$1" --argjson q "$2" --argjson r "$rl_reset" --argjson e "$3" \
+            --arg q5 "${4:-}" --argjson r5 "$rl_reset5" '
+      .session_id = $s
+    | .rate_limits = {seven_day: {used_percentage: $q, resets_at: $r}}
+    | if $q5 != "" then .rate_limits.five_hour = {used_percentage: ($q5 | tonumber), resets_at: $r5} else . end
+    | .prompt_cache.expires_at = $e' tests/fixtures/quotas.json)
+  strip "$(CLAUDE_STATUSLINE_FORMAT=blocks bash statusline.sh <<<"$json" | awk -F'\t' '$1 == "7d" { print $3 }')"
+  [[ $REPLY =~ [0-9]+% ]] && REPLY=${BASH_REMATCH[0]}
+}
+
+# Reset offert : Q retombe à 0 sans que resets_at change, et une session sans
+# réponse API depuis renvoie encore l'ancien Q à chaque rafraîchissement.
+rl_clear
+week a1 99 "$api_old"; check_eq "reset offert : avant" 99% "$REPLY"
+week b2 0 "$api_new";  check_eq "reset offert : après" 0% "$REPLY"
+week a1 99 "$api_old"; check_eq "reset offert : session inactive" 0% "$REPLY"
+
+# Cache écrit par une version sans heure de relevé (3 champs).
+rl_clear
+printf 'seven_day 99 %s\n' "$rl_reset" >"$XDG_CACHE_HOME/claude-statusline/rate-limits"
+week b2 0 "$api_new"; check_eq "reset offert : ancien cache" 0% "$REPLY"
+
+# Claude Code retire une fenêtre dès sa fin passée, sans réponse API : pas un
+# nouveau relevé pour l'autre fenêtre de la session.
+rl_clear
+week a1 99 "$api_old" 30; week b2 0 "$api_new"
+week a1 99 "$api_old";    check_eq "reset offert : fenêtre 5h retirée" 0% "$REPLY"
+
+# Consommation vue par une session sans réponse de son propre fil (sous-agents) :
+# son relevé qui change est plus récent que celui, inchangé, d'une autre session.
+rl_clear
+week a1 40 "$api_old"; week b2 45 "$api_new"; check_eq "relevé le plus récent" 45% "$REPLY"
+week a1 55 "$api_old"; check_eq "relevé qui change" 55% "$REPLY"
+week b2 45 "$api_new"; check_eq "relevé inchangé" 55% "$REPLY"
+
 [ "$fail" = 0 ] && echo OK
 exit "$fail"

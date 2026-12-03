@@ -84,6 +84,7 @@ fi
     # absents avant la première réponse API ; expires_at reste renseigné une fois froid.
     IFS= read -r cache_expires_s
     IFS= read -r cache_ttl
+    IFS= read -r session_id    # sert à dater les relevés de quotas
 } < <(jq -r '
     def num(f): if type == "number" then f else "" end;
     .cwd // "",
@@ -100,7 +101,8 @@ fi
     (.rate_limits.seven_day.used_percentage | num(round)),
     (.rate_limits.seven_day.resets_at | num(floor)),
     (.prompt_cache.expires_at | num(floor)),
-    .prompt_cache.ttl // ""
+    .prompt_cache.ttl // "",
+    .session_id // ""
 ' <<<"$input")
 now_s=$EPOCHSECONDS
 
@@ -390,9 +392,12 @@ pct_short=${pct_short:-$pct_display}
 # Les quotas sont communs à toutes les sessions, mais chacune ne reçoit
 # rate_limits qu'à SES réponses API : une session inactive garderait un Q figé
 # pendant qu'une autre consomme. Un fichier commun garde, par fenêtre, le relevé
-# le plus à jour : fenêtre la plus récente (resets_at le plus grand), et à
-# fenêtre égale le Q le plus haut (il ne fait que croître dans une fenêtre).
-# Format : une ligne « clé Q resets_at » par fenêtre.
+# le plus à jour : fenêtre la plus récente (resets_at le plus grand), puis relevé
+# le plus récent, puis Q le plus haut. Q ne fait pas que croître dans une
+# fenêtre : un reset offert par Anthropic le remet à 0 sans changer resets_at,
+# et les sessions sans réponse API depuis renvoient encore l'ancien Q.
+# Format : une ligne « clé Q resets_at heure_du_relevé » par fenêtre (heure 0
+# pour une ligne sans heure, écrite par une version antérieure).
 # Un fichier par compte : chaque compte a ses propres quotas.
 # Un relevé terminé depuis plus d'une fenêtre complète est périmé : aucune session
 # n'a revu cette fenêtre depuis, soit par inactivité, soit parce que le forfait
@@ -400,32 +405,82 @@ pct_short=${pct_short:-$pct_display}
 # prochaine écriture.
 RL_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/claude-statusline/rate-limits"
 [[ "$account_id" =~ ^[0-9A-Fa-f-]+$ ]] && RL_CACHE+="-$account_id"
-declare -A RL_PCT=() RL_RESET=() RL_LEN=([five_hour]=18000 [seven_day]=604800)
+declare -A RL_PCT=() RL_RESET=() RL_SEEN=() RL_LEN=([five_hour]=18000 [seven_day]=604800)
 if [ -r "$RL_CACHE" ]; then
-    while read -r k p r; do
+    while read -r k p r s; do
         # Valeurs entières uniquement : rien d'autre n'entre dans l'arithmétique.
-        [[ "$k" =~ ^(five_hour|seven_day)$ && "$p" =~ ^[0-9]+$ && "$r" =~ ^[0-9]+$ ]] || continue
+        [[ "$k" =~ ^(five_hour|seven_day)$ && "$p" =~ ^[0-9]+$ && "$r" =~ ^[0-9]+$ && "$s" =~ ^[0-9]*$ ]] \
+            || continue
         (( now_s >= r + RL_LEN[$k] )) && continue
-        RL_PCT[$k]=$p; RL_RESET[$k]=$r
+        RL_PCT[$k]=$p; RL_RESET[$k]=$r; RL_SEEN[$k]=${s:-0}
     done < "$RL_CACHE"
 fi
+
+# Écriture atomique ($1 = fichier, $2 = contenu) : plusieurs sessions
+# rafraîchissent en parallèle.
+write_atomic() {
+    local tmp
+    mkdir -p "${1%/*}" 2>/dev/null && tmp=$(mktemp "$1.XXXXXX" 2>/dev/null) || return 0
+    { printf '%s' "$2" > "$tmp" && mv -f "$tmp" "$1"; } || rm -f "$tmp"
+}
+
+# TTL du cache de prompt en secondes (« 5m », « 1h »), vide si inconnu.
+ttl_s=""
+if [[ "$cache_ttl" =~ ^([0-9]+)([smh])$ ]]; then
+    case "${BASH_REMATCH[2]}" in
+        s) ttl_s=${BASH_REMATCH[1]} ;;
+        m) ttl_s=$(( BASH_REMATCH[1] * 60 )) ;;
+        h) ttl_s=$(( BASH_REMATCH[1] * 3600 )) ;;
+    esac
+fi
+
+# Heure du relevé de cette session. rate_limits ne change qu'à une réponse API,
+# mais le script le relit toutes les 5 s : chaque session note son relevé et
+# l'heure où il est apparu (sessions/<id> : heure, puis « Q resets_at » de la
+# fenêtre 5h et de la fenêtre hebdo, vide si absente). Un relevé dont une
+# fenêtre présente a changé date de maintenant ; sinon il garde son heure. Une
+# fenêtre qui disparaît ne compte pas : Claude Code la retire dès sa fin passée,
+# sans réponse API. À la première rencontre (session ouverte avant ce fichier,
+# ou fichier nettoyé) : heure de la dernière réponse du fil principal (fin du
+# cache de prompt - TTL), à défaut 0. Pas au-delà, car rate_limits peut aussi
+# avancer sans elle (sous-agents).
+rl_seen=0
+[ -n "$cache_expires_s" ] && (( ttl_s > 0 )) && rl_seen=$(( cache_expires_s - ttl_s ))
+if [[ "$session_id" =~ ^[0-9A-Fa-f-]+$ && -n "$five_pct$week_pct" ]]; then
+    rl_session="${RL_CACHE%/*}/sessions/$session_id"
+    rl_cur=("${five_pct:+$five_pct $five_reset_s}" "${week_pct:+$week_pct $week_reset_s}")
+    rl_prev=("" "") prev_seen=""
+    [ -r "$rl_session" ] \
+        && { IFS= read -r prev_seen; IFS= read -r 'rl_prev[0]'; IFS= read -r 'rl_prev[1]'; } < "$rl_session"
+    if [[ "$prev_seen" =~ ^[0-9]+$ ]]; then
+        rl_seen=$prev_seen
+        for i in 0 1; do
+            [[ -n "${rl_cur[i]}" && "${rl_cur[i]}" != "${rl_prev[i]}" ]] && rl_seen=$now_s
+        done
+    else
+        # Ménage, une fois par nouvelle session : fichiers des sessions sans
+        # nouveau relevé depuis plus d'une semaine.
+        find "${rl_session%/*}" -type f -mtime +7 -delete 2>/dev/null
+    fi
+    [[ "$rl_seen ${rl_cur[0]}|${rl_cur[1]}" != "$prev_seen ${rl_prev[0]}|${rl_prev[1]}" ]] \
+        && write_atomic "$rl_session" "$rl_seen"$'\n'"${rl_cur[0]}"$'\n'"${rl_cur[1]}"$'\n'
+fi
+
 rl_changed=0
 rl_merge() {  # $1 = clé, $2 = Q vu par cette session, $3 = resets_at vu par cette session
-    local k="$1" p="$2" r="$3"
+    local k="$1" p="$2" r="$3" s="$rl_seen"
     [[ "$p" =~ ^[0-9]+$ && "$r" =~ ^[0-9]+$ ]] || return 0
     if [ -z "${RL_RESET[$k]:-}" ] || (( r > RL_RESET[$k] )) \
-        || { (( r == RL_RESET[$k] )) && (( p > RL_PCT[$k] )); }; then
-        RL_PCT[$k]=$p; RL_RESET[$k]=$r; rl_changed=1
+        || { (( r == RL_RESET[$k] )) && (( s > RL_SEEN[$k] || (s == RL_SEEN[$k] && p > RL_PCT[$k]) )); }; then
+        RL_PCT[$k]=$p; RL_RESET[$k]=$r; RL_SEEN[$k]=$s; rl_changed=1
     fi
 }
 rl_merge five_hour "$five_pct" "$five_reset_s"
 rl_merge seven_day "$week_pct" "$week_reset_s"
 if (( rl_changed )); then
-    # Écriture atomique : plusieurs sessions rafraîchissent en parallèle.
-    if mkdir -p "${RL_CACHE%/*}" 2>/dev/null && rl_tmp=$(mktemp "$RL_CACHE.XXXXXX" 2>/dev/null); then
-        for k in "${!RL_PCT[@]}"; do printf '%s %s %s\n' "$k" "${RL_PCT[$k]}" "${RL_RESET[$k]}"; done > "$rl_tmp" \
-            && mv -f "$rl_tmp" "$RL_CACHE" || rm -f "$rl_tmp"
-    fi
+    rl_lines=""
+    for k in "${!RL_PCT[@]}"; do rl_lines+="$k ${RL_PCT[$k]} ${RL_RESET[$k]} ${RL_SEEN[$k]}"$'\n'; done
+    write_atomic "$RL_CACHE" "$rl_lines"
 fi
 five_pct="${RL_PCT[five_hour]:-}"; five_reset_s="${RL_RESET[five_hour]:-}"
 week_pct="${RL_PCT[seven_day]:-}"; week_reset_s="${RL_RESET[seven_day]:-}"
@@ -615,14 +670,6 @@ fi
 # Texte coloré (sans fond), le temps écoulé arrondi en dessous :
 # « 42ₛ », « 12ₘ », « 1ₕ23ₘ », « 2ⱼ05ₕ ».
 cache_display="" cache_short=""
-ttl_s=""
-if [[ "$cache_ttl" =~ ^([0-9]+)([smh])$ ]]; then
-    case "${BASH_REMATCH[2]}" in
-        s) ttl_s=${BASH_REMATCH[1]} ;;
-        m) ttl_s=$(( BASH_REMATCH[1] * 60 )) ;;
-        h) ttl_s=$(( BASH_REMATCH[1] * 3600 )) ;;
-    esac
-fi
 if [ -n "$cache_expires_s" ] && (( ttl_s > 0 )); then
     since_s=$(( now_s - (cache_expires_s - ttl_s) ))
     (( since_s < 0 )) && since_s=0

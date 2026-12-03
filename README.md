@@ -226,7 +226,13 @@ reste identique à celle de la version commitée.
   tous les comptes, n'est plus lu dès que le compte est connu et peut être
   supprimé. Un relevé terminé depuis plus d'une fenêtre complète (5 h ou 7 jours)
   est ignoré : aucune session ne l'a revu depuis, par inactivité ou parce que le
-  forfait n'a plus cette fenêtre.
+  forfait n'a plus cette fenêtre. Dans une même fenêtre, le relevé le plus récent
+  l'emporte, même plus bas : un reset de quota offert par Anthropic remet le
+  quota à 0 sans changer la fin de fenêtre.
+- `~/.cache/claude-statusline/sessions/<session>` → dernier relevé des quotas
+  vu par chaque session et l'heure où il est apparu : une session inactive
+  renvoie le même relevé à chaque rafraîchissement, il garde alors son heure.
+  Supprimé au bout d'une semaine sans nouveau relevé.
 - `~/.cache/claude-statusline/latest-version` → dernière version publiée de
   Claude Code, mise en cache une heure.
 
